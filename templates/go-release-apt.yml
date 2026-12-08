@@ -1,0 +1,55 @@
+spec:
+  description: >-
+    Publish each stable release's deb packages to the APT repository: trigger
+    the repository's project, which adds them after go-release published them.
+  inputs:
+    stage:
+      default: release
+      description: Stage the job runs in; go-release's stage.
+    apt-repo-project:
+      default: $CLI_KIT_DEFAULT_APT_REPO_PROJECT
+      description: >-
+        Path of the GitLab project that publishes the APT repository. The
+        default takes the CI/CD variable CLI_KIT_DEFAULT_APT_REPO_PROJECT;
+        without it, or with an empty value, the job is left out.
+    name:
+      default: ""
+      description: >-
+        Package name, go-release's name. Empty means the GitLab project name.
+---
+# Publishes a stable release to the APT repository: triggers its project,
+# whose publish job takes the .deb files of the version from this project's
+# registry, checks them and adds them to the signed repository. Allowed to
+# fail, since the release itself is complete; the repository's pipeline says
+# why, and it can be run by hand there with the same variables.
+go-release-apt:
+  stage: $[[ inputs.stage ]]
+  interruptible: false
+  needs:
+    - job: go-release
+      artifacts: false
+  # The repository's pipeline gets the variables below, none of this
+  # project's own.
+  inherit:
+    variables: false
+  variables:
+    APT_PACKAGE: "$[[ inputs.name ]]"
+    APT_PROJECT_NAME: "$CI_PROJECT_NAME"
+    APT_VERSION: "$CI_COMMIT_TAG"
+    APT_PROJECT_ID: "$CI_PROJECT_ID"
+    APT_SOURCE_PIPELINE: "$CI_PIPELINE_URL"
+  rules:
+    # The input left at its default, $CLI_KIT_DEFAULT_APT_REPO_PROJECT, and
+    # that variable unset or empty: there is no repository to trigger. The
+    # quoted strings are compared as they are, so the first condition holds
+    # exactly when the input is its default.
+    - if: '"$[[ inputs.apt-repo-project ]]" == "$CLI_KIT_DEFAULT_APT_REPO_PROJECT" && ($CLI_KIT_DEFAULT_APT_REPO_PROJECT == null || $CLI_KIT_DEFAULT_APT_REPO_PROJECT == "")'
+      when: never
+    - if: '"$[[ inputs.apt-repo-project ]]" == "" || "$[[ inputs.apt-repo-project ]]" == "none"'
+      when: never
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  allow_failure: true
+  trigger:
+    # GitLab expands the group variable of the default here.
+    project: "$[[ inputs.apt-repo-project ]]"
+    strategy: depend

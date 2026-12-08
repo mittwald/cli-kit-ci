@@ -1,0 +1,126 @@
+# Security checks for a Go module, govulncheck and gosec: the GitHub Actions
+# counterpart of the GitLab component go-security. GitLab SAST and secret
+# detection have no counterpart here; enable CodeQL and secret scanning in the
+# repository's settings instead.
+#
+#   jobs:
+#     security:
+#       uses: mittwald/cli-kit-ci/.github/workflows/go-security.yml@<version>
+name: go-security
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        type: string
+        default: "."
+        description: Directory of the Go module, relative to the repository root.
+      go-version:
+        type: string
+        default: "1.27"
+        description: Go version for actions/setup-go; "1.27" is the newest 1.27 patch release.
+      govulncheck-version:
+        type: string
+        default: v1.9.0
+        description: Version of golang.org/x/vuln/cmd/govulncheck.
+      golangci-lint-version:
+        type: string
+        default: v2.15.0
+        description: golangci-lint version the gosec job runs.
+      gosec:
+        type: boolean
+        default: true
+        description: Run gosec, the Go security linter.
+      gosec-allow-failure:
+        type: boolean
+        default: false
+        description: >-
+          Report gosec findings without failing the workflow, for a project
+          whose findings are not fixed or excluded yet.
+      gosec-tests:
+        type: boolean
+        default: false
+        description: >-
+          Check test files with gosec too. Tests start subprocesses, read
+          fixtures by name and fake insecure servers on purpose, so they are
+          left out by default.
+      goprivate:
+        type: string
+        default: ""
+        description: GOPRIVATE pattern for private modules on github.com (fetched with GOPRIVATE_TOKEN).
+    secrets:
+      GOPRIVATE_TOKEN:
+        required: false
+        description: Token that can read the private modules on github.com (goprivate).
+
+permissions:
+  contents: read
+
+jobs:
+  # govulncheck reports known vulnerabilities in the module's dependencies and
+  # in the Go standard library, but only those the code can actually reach, so
+  # a finding always matters. It fails the workflow.
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    env:
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GONOSUMDB: ${{ inputs.goprivate }}
+      CLI_KIT_GOVULNCHECK_VERSION: ${{ inputs.govulncheck-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          check-latest: true
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+      - name: Private modules
+        if: inputs.goprivate != ''
+        env:
+          GOPRIVATE_TOKEN: ${{ secrets.GOPRIVATE_TOKEN }}
+        run: |
+          if [ -n "$GOPRIVATE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GOPRIVATE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+      - name: govulncheck
+        run: go run "golang.org/x/vuln/cmd/govulncheck@$CLI_KIT_GOVULNCHECK_VERSION" -show verbose ./...
+
+  gosec:
+    name: gosec
+    if: inputs.gosec
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.gosec-allow-failure }}
+    env:
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GONOSUMDB: ${{ inputs.goprivate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          check-latest: true
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+      - name: Private modules
+        if: inputs.goprivate != ''
+        env:
+          GOPRIVATE_TOKEN: ${{ secrets.GOPRIVATE_TOKEN }}
+        run: |
+          if [ -n "$GOPRIVATE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GOPRIVATE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+      # Only gosec, whatever the project's own linter configuration enables,
+      # but with its exclusions, so `//nolint:gosec` comments are honored.
+      # Every finding is listed: golangci-lint otherwise shows only three of a
+      # kind.
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ inputs.golangci-lint-version }}
+          working-directory: ${{ inputs.directory }}
+          args: --enable-only=gosec --tests=${{ inputs.gosec-tests }} --max-issues-per-linter=0 --max-same-issues=0

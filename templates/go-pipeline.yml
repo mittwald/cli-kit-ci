@@ -1,0 +1,29 @@
+spec:
+  description: Workflow rules and stages (verify, build, release) for a Go CLI pipeline.
+  inputs:
+    auto-cancel:
+      default: interruptible
+      options: [interruptible, conservative, none]
+      description: >-
+        What a new commit on the same ref cancels in older pipelines:
+        interruptible jobs, only pipelines that have not started a
+        non-interruptible job, or nothing.
+---
+# One pipeline per change: merge request pipelines while a merge request is
+# open, branch pipelines otherwise, and tag pipelines for releases. A project
+# that defines its own `workflow:` or `stages:` overrides these.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+  auto_cancel:
+    on_new_commit: $[[ inputs.auto-cancel ]]
+
+# build is for go-container's image, between the checks and the release.
+stages:
+  - verify
+  - build
+  - release

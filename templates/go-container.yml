@@ -1,0 +1,102 @@
+spec:
+  description: >-
+    Build a container image from a Dockerfile, and push it to the project's
+    container registry on version tags and the default branch.
+  inputs:
+    stage:
+      default: build
+      description: Stage the container job runs in.
+    context:
+      default: "."
+      description: Build context, relative to the repository root.
+    dockerfile:
+      default: ""
+      description: Dockerfile, relative to the repository root. Empty means the Dockerfile in the build context.
+    image:
+      default: $CI_REGISTRY_IMAGE
+      description: >-
+        Image repository the image is tagged and pushed as, without a tag. The
+        job logs in to $CI_REGISTRY with the job token, so the default, the
+        project's own container registry, needs no credentials.
+    build-args:
+      default: ""
+      description: >-
+        Extra build arguments, one KEY=value per line. VERSION is always
+        passed: the image tag (v1.2.3 on a tag, the short commit SHA otherwise).
+    docker-version:
+      default: 27.5.1
+      description: docker image tag of the Docker CLI the job runs.
+    dry-run:
+      type: boolean
+      default: false
+      description: Build the image in every pipeline, push nothing.
+---
+# Builds the image in every pipeline, so a broken Dockerfile fails the merge
+# request. Pushes `<image>:v1.2.3` for a version tag and `<image>:<short SHA>`
+# for the default branch; never a moving tag such as latest.
+#
+# There is no docker:dind service: the job expects a runner that mounts the
+# host's /var/run/docker.sock into every job container, the docker image's
+# entrypoint points the CLI at it, and a dind service would only fail to bind
+# that socket and hold the job up for its health check. On a runner without
+# the socket, add a docker:dind service to this job.
+container-image:
+  stage: $[[ inputs.stage ]]
+  image: docker:$[[ inputs.docker-version ]]-cli
+  # The Go build happens inside the image, with the daemon's layer cache.
+  cache: []
+  # The image is built from the commit; artifacts of earlier jobs would only
+  # end up in the build context.
+  dependencies: []
+  interruptible: true
+  variables:
+    CLI_KIT_CONTEXT: "$[[ inputs.context ]]"
+    CLI_KIT_DOCKERFILE: "$[[ inputs.dockerfile ]]"
+    CLI_KIT_IMAGE: "$[[ inputs.image ]]"
+    CLI_KIT_BUILD_ARGS: "$[[ inputs.build-args ]]"
+    CLI_KIT_DRY_RUN: "$[[ inputs.dry-run ]]"
+    CLI_KIT_IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+    CLI_KIT_PUSH: "false"
+  # The same version tags go-release releases.
+  rules:
+    - if: '$CLI_KIT_DRY_RUN != "true" && $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/'
+      variables:
+        CLI_KIT_IMAGE_TAG: $CI_COMMIT_TAG
+        CLI_KIT_PUSH: "true"
+    - if: '$CLI_KIT_DRY_RUN != "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        CLI_KIT_PUSH: "true"
+    - when: on_success
+  script:
+    - |
+      set -eu
+      if [ -z "$CLI_KIT_IMAGE" ]; then
+        echo "no image name: enable the project's container registry or set the image input" >&2
+        exit 1
+      fi
+      if ! docker version >/dev/null; then
+        echo "no Docker daemon: run this job on a runner that mounts /var/run/docker.sock, or add a docker:dind service" >&2
+        exit 1
+      fi
+      ref="$CLI_KIT_IMAGE:$CLI_KIT_IMAGE_TAG"
+      # --pull: build on the current base images, not whatever the daemon
+      # has cached.
+      set -- --pull --file "${CLI_KIT_DOCKERFILE:-$CLI_KIT_CONTEXT/Dockerfile}" --tag "$ref" \
+        --build-arg "VERSION=$CLI_KIT_IMAGE_TAG"
+      while read -r arg; do
+        if [ -n "$arg" ]; then
+          set -- "$@" --build-arg "$arg"
+        fi
+      done <<EOF
+      $CLI_KIT_BUILD_ARGS
+      EOF
+      # Also when nothing is pushed: a base image may come from this registry.
+      if [ -n "${CI_REGISTRY:-}" ]; then
+        printf '%s\n' "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+      fi
+      docker build "$@" "$CLI_KIT_CONTEXT"
+      if [ "$CLI_KIT_PUSH" = "true" ]; then
+        docker push "$ref"
+      else
+        echo "Built $ref without pushing it."
+      fi

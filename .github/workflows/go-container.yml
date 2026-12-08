@@ -1,0 +1,147 @@
+# Build a container image from a Dockerfile, and push it on version tags and
+# the default branch: the GitHub Actions counterpart of the GitLab component
+# go-container. The build runs the component's own script (test/github-sync.sh
+# checks that it is the same).
+#
+# Pushing to the default image, ghcr.io/<owner>/<repository>, needs
+# `permissions: packages: write` on the calling job.
+#
+#   jobs:
+#     container:
+#       permissions:
+#         contents: read
+#         packages: write
+#       uses: mittwald/cli-kit-ci/.github/workflows/go-container.yml@<version>
+name: go-container
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        type: string
+        default: "."
+        description: Build context, relative to the repository root.
+      dockerfile:
+        type: string
+        default: ""
+        description: Dockerfile, relative to the repository root. Empty means the Dockerfile in the build context.
+      image:
+        type: string
+        default: ""
+        description: >-
+          Image repository the image is tagged and pushed as, without a tag.
+          Empty means ghcr.io/<owner>/<repository>, in lower case.
+      registry:
+        type: string
+        default: ghcr.io
+        description: >-
+          Registry the job logs in to, with REGISTRY_USERNAME and
+          REGISTRY_PASSWORD, or with the workflow's token when they are not
+          given.
+      build-args:
+        type: string
+        default: ""
+        description: >-
+          Extra build arguments, one KEY=value per line. VERSION is always
+          passed: the image tag (v1.2.3 on a tag, the short commit SHA
+          otherwise).
+      dry-run:
+        type: boolean
+        default: false
+        description: Build the image in every run, push nothing.
+    secrets:
+      REGISTRY_USERNAME:
+        required: false
+        description: User for the registry; empty means the actor, with the workflow's token.
+      REGISTRY_PASSWORD:
+        required: false
+        description: Password or token for the registry; empty means the workflow's token.
+
+jobs:
+  # Builds the image in every run, so a broken Dockerfile fails the pull
+  # request. Pushes `<image>:v1.2.3` for a version tag and
+  # `<image>:<short SHA>` for the default branch; never a moving tag such as
+  # latest.
+  container-image:
+    name: container-image
+    runs-on: ubuntu-latest
+    env:
+      CLI_KIT_CONTEXT: ${{ inputs.context }}
+      CLI_KIT_DOCKERFILE: ${{ inputs.dockerfile }}
+      CLI_KIT_IMAGE: ${{ inputs.image }}
+      CLI_KIT_BUILD_ARGS: ${{ inputs.build-args }}
+      CLI_KIT_DRY_RUN: ${{ inputs.dry-run }}
+      CLI_KIT_REGISTRY: ${{ inputs.registry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The variables the component's script reads on GitLab.
+      - name: Tag and push
+        run: |
+          set -eu
+          if [ -z "$CLI_KIT_IMAGE" ]; then
+            CLI_KIT_IMAGE="$(printf '%s' "ghcr.io/$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          fi
+          default_branch="$(jq -r '.repository.default_branch // ""' "$GITHUB_EVENT_PATH")"
+          tag="${GITHUB_SHA:0:8}"
+          push=false
+          if [ "$CLI_KIT_DRY_RUN" != "true" ]; then
+            # The same version tags go-release releases.
+            if [ "$GITHUB_REF_TYPE" = tag ] &&
+              printf '%s\n' "$GITHUB_REF_NAME" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'; then
+              tag="$GITHUB_REF_NAME"
+              push=true
+            elif [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$default_branch" ] && [ "$GITHUB_REF" = "refs/heads/$default_branch" ]; then
+              push=true
+            fi
+          fi
+          # Logged in only to push: the workflow's token may not read
+          # packages in pull requests.
+          registry=""
+          if [ "$push" = true ]; then
+            registry="$CLI_KIT_REGISTRY"
+          fi
+          {
+            echo "CLI_KIT_IMAGE=$CLI_KIT_IMAGE"
+            echo "CLI_KIT_IMAGE_TAG=$tag"
+            echo "CLI_KIT_PUSH=$push"
+            echo "CI_REGISTRY=$registry"
+          } >>"$GITHUB_ENV"
+      - name: Build
+        id: build
+        env:
+          CI_REGISTRY_USER: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          CI_REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || github.token }}
+        run: |
+          set -eu
+          if [ -z "$CLI_KIT_IMAGE" ]; then
+            echo "no image name: enable the project's container registry or set the image input" >&2
+            exit 1
+          fi
+          if ! docker version >/dev/null; then
+            echo "no Docker daemon: run this job on a runner that mounts /var/run/docker.sock, or add a docker:dind service" >&2
+            exit 1
+          fi
+          ref="$CLI_KIT_IMAGE:$CLI_KIT_IMAGE_TAG"
+          # --pull: build on the current base images, not whatever the daemon
+          # has cached.
+          set -- --pull --file "${CLI_KIT_DOCKERFILE:-$CLI_KIT_CONTEXT/Dockerfile}" --tag "$ref" \
+            --build-arg "VERSION=$CLI_KIT_IMAGE_TAG"
+          while read -r arg; do
+            if [ -n "$arg" ]; then
+              set -- "$@" --build-arg "$arg"
+            fi
+          done <<EOF
+          $CLI_KIT_BUILD_ARGS
+          EOF
+          # Also when nothing is pushed: a base image may come from this registry.
+          if [ -n "${CI_REGISTRY:-}" ]; then
+            printf '%s\n' "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+          fi
+          docker build "$@" "$CLI_KIT_CONTEXT"
+          if [ "$CLI_KIT_PUSH" = "true" ]; then
+            docker push "$ref"
+          else
+            echo "Built $ref without pushing it."
+          fi

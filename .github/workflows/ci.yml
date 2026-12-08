@@ -1,0 +1,101 @@
+# Tests the reusable workflows on the example module, the way .gitlab-ci.yml
+# tests the GitLab components: the release as a snapshot, the image built
+# but not pushed. Also runs the scripts' tests and lints the workflows.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    uses: ./.github/workflows/go-verify.yml
+    with:
+      directory: test/example
+      # Runs the package install go-test does before the tests.
+      test-packages: bash
+
+  security:
+    uses: ./.github/workflows/go-security.yml
+    with:
+      directory: test/example
+
+  container:
+    uses: ./.github/workflows/go-container.yml
+    with:
+      context: test/example
+      dry-run: true
+
+  release:
+    needs: [verify, security]
+    uses: ./.github/workflows/go-release.yml
+    with:
+      directory: test/example
+      name: example
+      description: Example command-line tool for the cli-kit-ci self-test
+      maintainer: cli-kit-ci <noreply@example.com>
+      dry-run: true
+      # The deb packages register an APT repository; the key is a throwaway
+      # one that signs nothing, the same as test/release-script.sh uses.
+      apt-repo-url: https://apt.example.com/debian/
+      apt-repo-name: example-tools
+      apt-repo-key: mDMEawBlLRYJKwYBBAHaRw8BAQdAswu0WBRi0wYNYDv1mXODe/OP+SUMng2kHvQPEd+J8bm0N2NsaS1raXQtY2kgdGVzdCBrZXkgKG5vdCBmb3IgdXNlKSA8bm9yZXBseUBleGFtcGxlLmNvbT6IkAQTFgoAOBYhBHF7tS3rX+BSCQo+rPCvxb5Xp83lBQJrAGUtAhsDBQsJCAcCBhUKCQgLAgQWAgMBAh4BAheAAAoJEPCvxb5Xp83lRDcA/1HduL5HZZ9c5ZIbyggXt0zGkwPXCpCVga5nwuTcBqbaAP4+jFAQRs7Hgt6P/UDOsd5QLZKW1j9vRsjRXjYRb5z7Bg==
+      before-script: |
+        mkdir -p dist-extra
+        tar -czf dist-extra/example-extra.tar.gz README.md
+      extra-files: dist-extra/*
+
+  # Installs the example's deb package from the dry-run release on Debian and
+  # checks the APT repository its postinst registers.
+  apt-package:
+    needs: release
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - run: test/apt-package.sh dist/example_*_linux_amd64.deb example-tools
+
+  scripts:
+    name: scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache-dependency-path: test/example/go.sum
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.0
+          install-only: true
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-yaml jq dpkg shellcheck >/dev/null
+      - name: The workflows run the components' scripts
+        run: test/github-sync.sh
+      - name: Release script
+        run: test/release-script.sh
+      - name: Container script
+        run: test/container-script.sh
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12

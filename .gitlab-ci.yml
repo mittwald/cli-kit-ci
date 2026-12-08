@@ -1,0 +1,143 @@
+# Tests the components on the example module, and publishes a release to
+# the CI/CD Catalog when a version tag (1.2.3) is pushed.
+include:
+  - component: $CI_SERVER_FQDN/$CI_PROJECT_PATH/go-cli@$CI_COMMIT_SHA
+    inputs:
+      directory: test/example
+      name: example
+      description: Example command-line tool for the cli-kit-ci self-test
+      maintainer: cli-kit-ci <noreply@example.com>
+      # Runs the package install go-test does before the tests.
+      test-packages: bash
+      homebrew: true
+      # Neither the tap nor the APT repository depends on the CI/CD variables
+      # (CLI_KIT_DEFAULT_*) that the group of this project may set.
+      homebrew-tap: example/homebrew-tap
+      apt-repo-project: ""
+      # The deb packages register an APT repository; the key is a throwaway
+      # one that signs nothing, the same as test/release-script.sh uses.
+      apt-repo-url: https://apt.example.com/debian/
+      apt-repo-name: example-tools
+      apt-repo-key: mDMEawBlLRYJKwYBBAHaRw8BAQdAswu0WBRi0wYNYDv1mXODe/OP+SUMng2kHvQPEd+J8bm0N2NsaS1raXQtY2kgdGVzdCBrZXkgKG5vdCBmb3IgdXNlKSA8bm9yZXBseUBleGFtcGxlLmNvbT6IkAQTFgoAOBYhBHF7tS3rX+BSCQo+rPCvxb5Xp83lBQJrAGUtAhsDBQsJCAcCBhUKCQgLAgQWAgMBAh4BAheAAAoJEPCvxb5Xp83lRDcA/1HduL5HZZ9c5ZIbyggXt0zGkwPXCpCVga5nwuTcBqbaAP4+jFAQRs7Hgt6P/UDOsd5QLZKW1j9vRsjRXjYRb5z7Bg==
+      # go-apt-files writes the same files for jobs that build packages
+      # themselves.
+      apt-files: true
+      # Never publish the example: build the whole release as a snapshot,
+      # build the image without pushing it, and only list what latest would
+      # upload.
+      dry-run: true
+      container: true
+      latest: true
+      # The release waits for these jobs only, publishes the file
+      # release-extra-file built, and packages one more itself.
+      release-needs:
+        - go-test
+        - go-mod-tidy
+        - go-lint
+        - govulncheck
+        - gosec
+        - container-image
+        - job: release-extra-file
+          artifacts: true
+      release-before-script:
+        - tar -czf dist-extra/example-extra.tar.gz README.md
+      extra-files: dist-extra/*
+
+# A file another job builds for the release (release-needs, extra-files).
+release-extra-file:
+  stage: verify
+  image: alpine:3.22
+  needs: []
+  interruptible: true
+  rules:
+    - when: on_success
+  script:
+    - mkdir -p test/example/dist-extra
+    - echo "built by $CI_JOB_NAME in pipeline $CI_PIPELINE_ID" > test/example/dist-extra/example-extra.txt
+  artifacts:
+    paths:
+      - test/example/dist-extra/
+    expire_in: 1 day
+
+# Runs the go-release script on what the example does not cover: the main
+# package at the module root, a module's own configuration, no main package,
+# extra files and the latest upload, and a real release (with publishing
+# skipped) from a checkout that ignores nothing, the way GitLab Runner runs it.
+release-script:
+  stage: verify
+  image:
+    name: goreleaser/goreleaser:v2.20.0
+    entrypoint: [""]
+  needs: []
+  interruptible: true
+  rules:
+    - when: on_success
+  script:
+    - apk add --no-cache bash python3 py3-yaml jq dpkg >/dev/null
+    - test/release-script.sh
+
+# Runs the go-container script against a stand-in docker that records its
+# calls: what is built and pushed for a version tag, the default branch and
+# everything else.
+container-script:
+  stage: verify
+  image: alpine:3.22
+  needs: []
+  interruptible: true
+  rules:
+    - when: on_success
+  script:
+    - apk add --no-cache bash python3 py3-yaml >/dev/null
+    - test/container-script.sh
+
+# The GitHub Actions workflows run the same scripts as the components:
+# test/github-sync.sh checks that they do.
+github-sync:
+  stage: verify
+  image: alpine:3.22
+  needs: []
+  interruptible: true
+  rules:
+    - when: on_success
+  script:
+    - apk add --no-cache bash python3 py3-yaml >/dev/null
+    - test/github-sync.sh
+
+# Installs the example's deb package from the dry-run release on Debian and
+# checks the APT repository its postinst registers.
+apt-package:
+  stage: release
+  image: debian:trixie
+  needs:
+    - job: go-release
+      artifacts: true
+  interruptible: true
+  rules:
+    - when: on_success
+  script:
+    - test/apt-package.sh test/example/dist/example_*_linux_amd64.deb example-tools
+
+catalog-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs:
+    - go-test
+    - go-mod-tidy
+    - go-lint
+    - govulncheck
+    - gosec
+    - container-image
+    - go-release
+    - go-release-latest
+    - release-script
+    - container-script
+    - github-sync
+    - apt-package
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/'
+  script:
+    - echo "Publishing $CI_PROJECT_PATH $CI_COMMIT_TAG to the CI/CD Catalog."
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: $CI_COMMIT_TAG
+    description: "cli-kit-ci $CI_COMMIT_TAG. See the README for the components and their inputs."

@@ -1,0 +1,897 @@
+# Release a Go CLI with GoReleaser on semver tags, with a generated
+# configuration: the GitHub Actions counterpart of the GitLab component
+# go-release, with the same inputs where they apply. The configuration and the
+# release run the component's own scripts (test/github-sync.sh checks that
+# they are the same); GoReleaser publishes a GitHub release with the archives,
+# checksums.txt and the deb and rpm packages.
+#
+# Publishing needs `permissions: contents: write` on the calling job. After a
+# stable release (v1.2.3), go-release-apt notifies the APT repository, when
+# the CLI_KIT_APT_TRIGGER_URL secret is set (see the README).
+#
+#   jobs:
+#     release:
+#       needs: [verify, security]
+#       permissions:
+#         contents: write
+#       uses: mittwald/cli-kit-ci/.github/workflows/go-release.yml@<version>
+#       secrets: inherit
+name: go-release
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        type: string
+        default: "."
+        description: Directory of the Go module, relative to the repository root.
+      goreleaser-version:
+        type: string
+        default: v2.20.0
+        description: GoReleaser version. Pin it; never use latest.
+      config:
+        type: string
+        default: ""
+        description: >-
+          Path of a GoReleaser configuration to use as it is, relative to the
+          module directory. Empty means the module's .goreleaser.yaml or
+          .goreleaser.yml if it has one, and a generated configuration
+          otherwise.
+      name:
+        type: string
+        default: ""
+        description: Project name for archives and deb/rpm packages. Empty means the repository name.
+      binary:
+        type: string
+        default: ""
+        description: Name of the built binary. Empty means the project name.
+      main:
+        type: string
+        default: ""
+        description: >-
+          Main package to build. Empty means ./cmd/<binary> when that
+          directory exists, else the only directory under ./cmd, else the
+          module root.
+      description:
+        type: string
+        default: ""
+        description: One-line description for the packages. Empty means the repository description.
+      maintainer:
+        type: string
+        default: ""
+        description: Maintainer of the deb/rpm packages, as "Name <email>".
+      completions:
+        type: boolean
+        default: true
+        description: >-
+          Ship bash, zsh, fish and PowerShell completions generated with
+          `<binary> completion <shell>` (cobra's completion command).
+      packages:
+        type: boolean
+        default: true
+        description: Build deb and rpm packages.
+      homebrew:
+        type: boolean
+        default: false
+        description: Publish a Homebrew formula. Not supported on GitHub yet; true fails the release.
+      apt-repo-url:
+        type: string
+        default: ""
+        description: >-
+          URL of the APT repository the deb packages register on
+          installation, e.g. https://apt.example.com/debian/. Empty means the
+          variable CLI_KIT_DEFAULT_APT_REPO_URL; "none", or neither, registers
+          none.
+      apt-repo-key:
+        type: string
+        default: ""
+        description: >-
+          Public key that signs the APT repository, as the base64 of the
+          binary key on one line (`gpg --export <fingerprint> | base64 -w0`).
+          Empty means the variable CLI_KIT_DEFAULT_APT_REPO_KEY.
+      apt-repo-name:
+        type: string
+        default: ""
+        description: >-
+          Name of the APT repository's files in /etc/apt, and the Origin of
+          its Release. Empty means the variable CLI_KIT_DEFAULT_APT_REPO_NAME.
+      apt-trigger-ref:
+        type: string
+        default: ""
+        description: >-
+          Ref of the pipeline go-release-apt triggers. Empty means the
+          variable CLI_KIT_APT_TRIGGER_REF, else main.
+      dry-run:
+        type: boolean
+        default: false
+        description: >-
+          Build a snapshot in every run instead of releasing on tags:
+          everything is built and kept as the workflow artifact
+          <artifact-name>, nothing is published.
+      require-default-branch:
+        type: boolean
+        default: true
+        description: Refuse to release a tag whose commit is not on the default branch.
+      goprivate:
+        type: string
+        default: ""
+        description: GOPRIVATE pattern for private modules on github.com (fetched with GOPRIVATE_TOKEN).
+      go-version:
+        type: string
+        default: "1.27"
+        description: >-
+          Go release the binaries are built with, for actions/setup-go: "1.27"
+          is the newest 1.27 patch release, "1.27.4" exactly that one.
+      go-toolchain:
+        type: string
+        default: ""
+        description: GOTOOLCHAIN for the release build, e.g. "go1.27.4". Overrides go-version.
+      download-artifacts:
+        type: string
+        default: ""
+        description: >-
+          Pattern of workflow artifacts of earlier jobs to download into the
+          module directory before before-script, e.g. "cgo-*".
+      before-script:
+        type: string
+        default: ""
+        description: >-
+          Shell commands run in the module directory before GoReleaser, e.g.
+          to package what another job built into a file for extra-files.
+      extra-files:
+        type: string
+        default: ""
+        description: >-
+          Files to publish with the release besides GoReleaser's own, as
+          globs relative to the module directory, separated by spaces. The
+          generated configuration attaches and checksums them; a module's own
+          configuration has to list them in release.extra_files and
+          checksum.extra_files itself.
+      release-header:
+        type: string
+        default: ""
+        description: >-
+          Markdown at the top of the release notes, before the changelog; it
+          may use GoReleaser templates such as {{ .Tag }}. Empty means
+          "# <name> <tag>". Only for the generated configuration.
+      artifact-name:
+        type: string
+        default: release
+        description: Name of the workflow artifact that keeps the release files.
+    secrets:
+      GOPRIVATE_TOKEN:
+        required: false
+        description: Token that can read the private modules on github.com (goprivate).
+      CLI_KIT_APT_TRIGGER_URL:
+        required: false
+        description: >-
+          URL go-release-apt posts a stable release to, e.g. a GitLab pipeline
+          trigger (https://gitlab.example.com/api/v4/projects/<id>/trigger/pipeline).
+          Unset turns go-release-apt off.
+      CLI_KIT_APT_TRIGGER_TOKEN:
+        required: false
+        description: Token go-release-apt sends with it (the GitLab pipeline trigger token).
+    outputs:
+      released:
+        description: '"true" when the run built a release (a version tag, or dry-run).'
+        value: ${{ jobs.go-release.outputs.released }}
+      tag:
+        description: The released tag; empty for a dry run.
+        value: ${{ jobs.go-release.outputs.tag }}
+      debs:
+        description: File names of the deb packages, separated by spaces.
+        value: ${{ jobs.go-release.outputs.debs }}
+
+jobs:
+  go-release:
+    name: go-release
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.mode.outputs.released }}
+      stable: ${{ steps.mode.outputs.stable }}
+      tag: ${{ steps.mode.outputs.tag }}
+      debs: ${{ steps.files.outputs.debs }}
+    env:
+      # The generated configuration leaves out GitLab's URLs and refuses
+      # Homebrew.
+      CLI_KIT_FORGE: github
+      GITHUB_TOKEN: ${{ github.token }}
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GONOSUMDB: ${{ inputs.goprivate }}
+      GOTOOLCHAIN: ${{ inputs.go-toolchain || 'local' }}
+      CLI_KIT_DIR: ${{ inputs.directory }}
+      CLI_KIT_CONFIG: ${{ inputs.config }}
+      CLI_KIT_NAME: ${{ inputs.name }}
+      CLI_KIT_BINARY: ${{ inputs.binary }}
+      CLI_KIT_MAIN: ${{ inputs.main }}
+      CLI_KIT_DESCRIPTION: ${{ inputs.description }}
+      CLI_KIT_MAINTAINER: ${{ inputs.maintainer }}
+      CLI_KIT_COMPLETIONS: ${{ inputs.completions }}
+      CLI_KIT_PACKAGES: ${{ inputs.packages }}
+      CLI_KIT_HOMEBREW: ${{ inputs.homebrew }}
+      CLI_KIT_HOMEBREW_TAP: ""
+      CLI_KIT_APT_REPO_URL: ${{ inputs.apt-repo-url || vars.CLI_KIT_DEFAULT_APT_REPO_URL }}
+      CLI_KIT_APT_REPO_KEY: ${{ inputs.apt-repo-key || vars.CLI_KIT_DEFAULT_APT_REPO_KEY }}
+      CLI_KIT_APT_REPO_NAME: ${{ inputs.apt-repo-name || vars.CLI_KIT_DEFAULT_APT_REPO_NAME }}
+      CLI_KIT_DRY_RUN: ${{ inputs.dry-run }}
+      CLI_KIT_REQUIRE_DEFAULT_BRANCH: ${{ inputs.require-default-branch }}
+      CLI_KIT_EXTRA_FILES: ${{ inputs.extra-files }}
+      CLI_KIT_RELEASE_HEADER: ${{ inputs.release-header }}
+    steps:
+      # Releases version tags (v1.2.3, v1.2.3-rc.1), or anything with dry-run,
+      # and sets the variables the component's scripts read on GitLab.
+      - name: Mode
+        id: mode
+        run: |
+          set -eu
+          tag=""
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          released=false
+          stable=false
+          if [ "$CLI_KIT_DRY_RUN" = "true" ]; then
+            released=true
+            tag=""
+          elif printf '%s\n' "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'; then
+            released=true
+            if printf '%s\n' "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+              stable=true
+            fi
+          else
+            echo "::notice::Not a version tag (v1.2.3): nothing to release."
+          fi
+          {
+            echo "released=$released"
+            echo "stable=$stable"
+            echo "tag=$tag"
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo "CI_PROJECT_NAME=${GITHUB_REPOSITORY##*/}"
+            echo "CI_PROJECT_DESCRIPTION=$(jq -r '.repository.description // ""' "$GITHUB_EVENT_PATH" | tr -d '\r\n')"
+            echo "CI_PROJECT_NAMESPACE=$GITHUB_REPOSITORY_OWNER"
+            echo "CI_PROJECT_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            echo "CI_SERVER_HOST=${GITHUB_SERVER_URL#https://}"
+            echo "CI_DEFAULT_BRANCH=$(jq -r '.repository.default_branch // "main"' "$GITHUB_EVENT_PATH")"
+            echo "CI_COMMIT_SHA=$GITHUB_SHA"
+            echo "CI_COMMIT_TAG=$tag"
+          } >>"$GITHUB_ENV"
+      # The whole history and every tag, for the changelog. The credentials
+      # stay for the fetch of the default branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.mode.outputs.released == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.mode.outputs.released == 'true'
+        with:
+          go-version: ${{ inputs.go-version }}
+          check-latest: true
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        if: steps.mode.outputs.released == 'true'
+        with:
+          distribution: goreleaser
+          version: ${{ inputs.goreleaser-version }}
+          install-only: true
+      - name: Private modules
+        if: steps.mode.outputs.released == 'true' && inputs.goprivate != ''
+        env:
+          GOPRIVATE_TOKEN: ${{ secrets.GOPRIVATE_TOKEN }}
+        run: |
+          if [ -n "$GOPRIVATE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GOPRIVATE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.mode.outputs.released == 'true' && inputs.download-artifacts != ''
+        with:
+          pattern: ${{ inputs.download-artifacts }}
+          path: ${{ inputs.directory }}
+          merge-multiple: true
+      # The project's own preparation: the before-script input.
+      - name: Before script
+        if: steps.mode.outputs.released == 'true' && inputs.before-script != ''
+        working-directory: ${{ inputs.directory }}
+        env:
+          CLI_KIT_BEFORE_SCRIPT: ${{ inputs.before-script }}
+        run: eval "$CLI_KIT_BEFORE_SCRIPT"
+      # The APT files, the configuration and GoReleaser: the scripts of the
+      # GitLab component's go-release job, as they are, in one shell like
+      # there, since the later ones use what the earlier ones export.
+      - name: GoReleaser
+        id: release
+        if: steps.mode.outputs.released == 'true'
+        working-directory: ${{ inputs.directory }}
+        run: |
+          set -eu
+          # Inputs left at their defaults name a CI/CD variable
+          # ($CLI_KIT_DEFAULT_...), which is empty when it is not set; should a
+          # runner leave the reference as it is, it counts as empty too. "none"
+          # turns the APT repository off.
+          case "${CLI_KIT_APT_REPO_URL:-}" in none|'$'*) CLI_KIT_APT_REPO_URL="" ;; esac
+          case "${CLI_KIT_APT_REPO_KEY:-}" in '$'*) CLI_KIT_APT_REPO_KEY="" ;; esac
+          case "${CLI_KIT_APT_REPO_NAME:-}" in '$'*) CLI_KIT_APT_REPO_NAME="" ;; esac
+          apt=false
+          apt_dir=.cli-kit-ci/apt
+          apt_name="$CLI_KIT_APT_REPO_NAME"
+          rm -rf "$apt_dir"
+          if [ "$CLI_KIT_PACKAGES" = "true" ] && [ -n "$CLI_KIT_APT_REPO_URL" ]; then
+            if ! printf '%s\n' "$CLI_KIT_APT_REPO_URL" | grep -Eqx 'https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?'; then
+              echo "invalid apt-repo-url: '$CLI_KIT_APT_REPO_URL', expected an https URL" >&2
+              exit 1
+            fi
+            if [ -z "$apt_name" ]; then
+              echo "apt-repo-url needs apt-repo-name, the Origin of the repository's Release" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$apt_name" | grep -Eqx '[a-z0-9][a-z0-9-]*'; then
+              echo "invalid apt-repo-name: '$apt_name'" >&2
+              exit 1
+            fi
+            if [ -z "$CLI_KIT_APT_REPO_KEY" ]; then
+              echo "apt-repo-url needs apt-repo-key, the repository's signing key" >&2
+              exit 1
+            fi
+            mkdir -p "$apt_dir"
+            # A binary OpenPGP key starts with a public-key packet: tag 6 in
+            # the old (0x98, 0x99) or the new packet format (0xc6).
+            if ! printf '%s' "$CLI_KIT_APT_REPO_KEY" | tr -d ' \t\r\n' | base64 -d > "$apt_dir/$apt_name.gpg" 2>/dev/null ||
+              ! case "$(od -An -tx1 -N1 "$apt_dir/$apt_name.gpg" | tr -d ' \n')" in 98|99|c6) true ;; *) false ;; esac; then
+              echo "invalid apt-repo-key: expected the base64 of a binary public key (gpg --export <fingerprint> | base64 -w0)" >&2
+              exit 1
+            fi
+            # @PACKAGE@ is the installing package, which the postinst fills in.
+            {
+              cat <<'EOF'
+          # Written by the @PACKAGE@ package; no package replaces it while it exists.
+          # Set "Enabled: no" to stop using the repository.
+          Types: deb
+          URIs: @APT_URL@
+          Suites: stable
+          Components: main
+          Signed-By: /etc/apt/keyrings/@APT_NAME@.gpg
+          By-Hash: force
+          EOF
+            } | sed -e "s|@APT_NAME@|$apt_name|g" -e "s|@APT_URL@|$CLI_KIT_APT_REPO_URL|g" \
+              > "$apt_dir/$apt_name.sources"
+            # The repository offers whatever the tools publish. Below the
+            # priority of the distribution's repositories (500), it can add
+            # packages but never replace one of theirs.
+            {
+              cat <<'EOF'
+          Explanation: Written by the @PACKAGE@ package. Packages of the @APT_NAME@ repository
+          Explanation: never replace a version that another repository offers.
+          Package: *
+          Pin: release o=@APT_NAME@
+          Pin-Priority: 100
+          EOF
+            } | sed -e "s|@APT_NAME@|$apt_name|g" > "$apt_dir/$apt_name.pref"
+            {
+              cat <<'EOF'
+          #!/bin/sh
+          # Registers the @APT_NAME@ APT repository, which offers updates of this
+          # package. The keyring holds every key a package brought, so installing an
+          # older package after a key rotation does not take the new key back; the
+          # sources and the pin are written once and then left to the administrator.
+          set -e
+          # dpkg configures with "configure"; rpm passes a count and has no APT.
+          [ "${1:-}" = configure ] || exit 0
+          [ -d /etc/apt/sources.list.d ] || exit 0
+          package="${DPKG_MAINTSCRIPT_PACKAGE:?not run by dpkg}"
+          from="/usr/share/$package/apt"
+          keyring=/etc/apt/keyrings/@APT_NAME@.gpg
+          sources=/etc/apt/sources.list.d/@APT_NAME@.sources
+          pin=/etc/apt/preferences.d/@APT_NAME@.pref
+          keys=/etc/apt/keyrings/@APT_NAME@.d
+          mkdir -p /etc/apt/keyrings /etc/apt/preferences.d "$keys"
+          sum="$(sha256sum "$from/@APT_NAME@.gpg" | cut -d ' ' -f 1)"
+          if [ ! -e "$keys/$sum.gpg" ]; then
+            install -m 0644 "$from/@APT_NAME@.gpg" "$keys/$sum.gpg"
+          fi
+          cat "$keys"/*.gpg > "$keyring.new"
+          chmod 0644 "$keyring.new"
+          if cmp -s "$keyring.new" "$keyring"; then
+            rm -f "$keyring.new"
+          else
+            mv -f "$keyring.new" "$keyring"
+          fi
+          # write FILE SOURCE copies SOURCE to FILE, with the package name filled in.
+          write() {
+            sed "s|@PACKAGE@|$package|g" "$2" > "$1.new"
+            chmod 0644 "$1.new"
+            mv -f "$1.new" "$1"
+          }
+          if [ ! -e "$pin" ]; then
+            write "$pin" "$from/@APT_NAME@.pref"
+          fi
+          if [ ! -e "$sources" ]; then
+            write "$sources" "$from/@APT_NAME@.sources"
+            echo "Added the @APT_NAME@ APT repository ($sources): apt update and apt upgrade now update $package."
+          fi
+          exit 0
+          EOF
+            } | sed -e "s|@APT_NAME@|$apt_name|g" > "$apt_dir/postinst"
+            apt=true
+            echo "The deb packages register the APT repository $CLI_KIT_APT_REPO_URL ($apt_name): files in $apt_dir."
+          fi
+          # Resolve the configuration: an explicit one, the module's own, or a
+          # generated one. The generated file lives outside the checkout, since
+          # GoReleaser refuses to release from a dirty tree.
+          set -eu
+          mkdir -p /tmp/cli-kit-ci
+          # The extra-files globs go into the configuration and into
+          # .git/info/exclude as they are: plain paths and wildcards only.
+          set -f
+          for glob in $CLI_KIT_EXTRA_FILES; do
+            case "$glob" in
+              *[!A-Za-z0-9._/*?+-]*) echo "invalid extra-files glob: '$glob'" >&2; exit 1 ;;
+            esac
+          done
+          set +f
+          config="$CLI_KIT_CONFIG"
+          if [ -z "$config" ]; then
+            for candidate in .goreleaser.yaml .goreleaser.yml; do
+              if [ -f "$candidate" ]; then config="$candidate"; break; fi
+            done
+          fi
+          if [ -n "$config" ]; then
+            echo "Using the module's GoReleaser configuration $config."
+          else
+            config=/tmp/cli-kit-ci/goreleaser.yaml
+            name="${CLI_KIT_NAME:-$CI_PROJECT_NAME}"
+            binary="${CLI_KIT_BINARY:-$name}"
+            main="$CLI_KIT_MAIN"
+            if [ -z "$main" ]; then
+              # ./cmd/<binary>, else the only directory under ./cmd, else the root.
+              # find fails without ./cmd, which pipefail would turn into an exit.
+              commands=""
+              if [ -d cmd ]; then
+                commands="$(find cmd -mindepth 1 -maxdepth 1 -type d | sort)"
+              fi
+              if [ -d "cmd/$binary" ]; then
+                main="./cmd/$binary"
+              elif [ -n "$commands" ] && [ "$(printf '%s\n' "$commands" | wc -l)" -eq 1 ]; then
+                main="./$commands"
+              else
+                main="."
+              fi
+            fi
+            if ! ls "$main"/*.go >/dev/null 2>&1; then
+              echo "no Go files in $main: set the main input to the main package, e.g. ./cmd/$binary" >&2
+              exit 1
+            fi
+            export CLI_KIT_DESCRIPTION="${CLI_KIT_DESCRIPTION:-${CI_PROJECT_DESCRIPTION:-$name}}"
+            export CLI_KIT_MAINTAINER="${CLI_KIT_MAINTAINER:-$CI_PROJECT_NAMESPACE <noreply@$CI_SERVER_HOST>}"
+            # The forge GoReleaser publishes to: gitlab, or github for the GitHub
+            # Actions workflow, which runs this same script.
+            forge="${CLI_KIT_FORGE:-gitlab}"
+            tap="${CLI_KIT_HOMEBREW_TAP:-}"
+            case "$tap" in none|'$'*) tap="" ;; esac
+            tap_owner="${tap%/*}"
+            tap_name="${tap##*/}"
+            # The extra-files globs, as the extra_files list of the section above.
+            extra_files() {
+              if [ -n "$CLI_KIT_EXTRA_FILES" ]; then
+                echo "  extra_files:"
+                set -f
+                for glob in $CLI_KIT_EXTRA_FILES; do
+                  printf '    - glob: "%s"\n' "$glob"
+                done
+                set +f
+              fi
+            }
+            # These values go into the configuration as they are; refuse anything
+            # that could break out of a YAML scalar.
+            for value in "$name" "$binary" "$main"; do
+              case "$value" in
+                *[!A-Za-z0-9._/-]*|"") echo "invalid name, binary or main: '$value'" >&2; exit 1 ;;
+              esac
+            done
+            if [ "$CLI_KIT_HOMEBREW" = "true" ]; then
+              # Homebrew is GitLab's only for now: the formula downloads from the
+              # Generic Package Registry.
+              if [ "$forge" != gitlab ]; then
+                echo "homebrew is not supported on $forge yet" >&2
+                exit 1
+              fi
+              if [ -z "$tap" ]; then
+                echo "homebrew needs homebrew-tap, or the CI/CD variable CLI_KIT_DEFAULT_HOMEBREW_TAP" >&2
+                exit 1
+              fi
+              for value in "$tap_owner" "$tap_name"; do
+                case "$value" in
+                  *[!A-Za-z0-9._/-]*|"") echo "invalid homebrew-tap: '$tap'" >&2; exit 1 ;;
+                esac
+              done
+              # The maintainer also authors the formula commits: a tap with the
+              # "commit author must be a GitLab user" push rule rejects
+              # GoReleaser's default author.
+              case "$CLI_KIT_MAINTAINER" in
+                ?*" <"?*@?*">")
+                  export CLI_KIT_COMMIT_AUTHOR_NAME="${CLI_KIT_MAINTAINER%% <*}"
+                  CLI_KIT_COMMIT_AUTHOR_EMAIL="${CLI_KIT_MAINTAINER##*<}"
+                  export CLI_KIT_COMMIT_AUTHOR_EMAIL="${CLI_KIT_COMMIT_AUTHOR_EMAIL%>}"
+                  ;;
+                *)
+                  echo "invalid maintainer: '$CLI_KIT_MAINTAINER', expected \"Name <email>\"" >&2
+                  exit 1
+                  ;;
+              esac
+              if [ "$CLI_KIT_DRY_RUN" = "true" ]; then
+                # A snapshot renders the formula but pushes nothing.
+                export HOMEBREW_TAP_TOKEN="${HOMEBREW_TAP_TOKEN:-dry-run}" DOWNLOADER_TOKEN="${DOWNLOADER_TOKEN:-dry-run}"
+              else
+                : "${HOMEBREW_TAP_TOKEN:?homebrew needs the HOMEBREW_TAP_TOKEN variable}"
+                : "${DOWNLOADER_TOKEN:?homebrew needs the DOWNLOADER_TOKEN variable}"
+              fi
+            fi
+            {
+              cat <<'EOF'
+          version: 2
+          project_name: @NAME@
+          EOF
+              if [ "$CLI_KIT_COMPLETIONS" = "true" ]; then
+                cat <<'EOF'
+          before:
+            hooks:
+              # The packaged completion scripts come from the binary itself.
+              - mkdir -p completions
+              - sh -c 'go run @MAIN@ completion bash > completions/@BINARY@.bash'
+              - sh -c 'go run @MAIN@ completion zsh > completions/_@BINARY@'
+              - sh -c 'go run @MAIN@ completion fish > completions/@BINARY@.fish'
+              - sh -c 'go run @MAIN@ completion powershell > completions/@BINARY@.ps1'
+          EOF
+              fi
+              cat <<'EOF'
+          builds:
+            - id: @NAME@
+              main: @MAIN@
+              binary: @BINARY@
+              env:
+                - CGO_ENABLED=0
+              targets:
+                - linux_amd64_v1
+                - linux_arm64
+                - linux_arm_7
+                - darwin_arm64
+                - darwin_amd64_v1
+                - windows_amd64_v1
+              flags:
+                - -trimpath
+              mod_timestamp: "{{ .CommitTimestamp }}"
+              # cli-kit's buildinfo and the main.version convention; -X on a
+              # variable the binary lacks is ignored.
+              ldflags:
+                - -s -w
+                - -X github.com/mittwald/cli-kit/buildinfo.Version={{ .Version }}
+                - -X github.com/mittwald/cli-kit/buildinfo.Commit={{ .FullCommit }}
+                - -X github.com/mittwald/cli-kit/buildinfo.Date={{ .CommitDate }}
+                - -X main.version={{ .Version }}
+                - -X main.commit={{ .FullCommit }}
+                - -X main.date={{ .CommitDate }}
+          archives:
+            - id: binaries
+              ids:
+                - @NAME@
+              # The name cli-kit's selfupdate.VersionedAssets("@NAME@") looks for.
+              name_template: >-
+                {{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}
+                {{- with .Arm }}v{{ . }}{{ end }}
+              formats:
+                - tar.gz
+              format_overrides:
+                - goos: windows
+                  formats:
+                    - zip
+              files:
+          EOF
+              for doc in README* LICENSE*; do
+                if [ -f "$doc" ]; then printf '      - %s\n' "$doc"; fi
+              done
+              if [ "$CLI_KIT_COMPLETIONS" = "true" ]; then
+                cat <<'EOF'
+                - src: completions/*
+                  dst: completions
+                  strip_parent: true
+                  info:
+                    mode: 0644
+                    mtime: "{{ .CommitDate }}"
+          EOF
+              fi
+              cat <<'EOF'
+          checksum:
+            # cli-kit's selfupdate verifies every download against this file.
+            name_template: checksums.txt
+            algorithm: sha256
+          EOF
+              extra_files
+              cat <<'EOF'
+          changelog:
+            use: git
+            sort: asc
+            abbrev: 8
+            filters:
+              exclude:
+                - "^docs:"
+                - "^test:"
+                - "^chore:"
+                - "^ci:"
+                - "^style:"
+                - "^Merge branch"
+                - "^Merge remote-tracking branch"
+            groups:
+              - title: Features
+                regexp: '^.*?feat(\([[:word:]-]+\))??!?:.+$'
+                order: 0
+              - title: Bug fixes
+                regexp: '^.*?fix(\([[:word:]-]+\))??!?:.+$'
+                order: 1
+              - title: Refactoring
+                regexp: '^.*?refactor(\([[:word:]-]+\))??!?:.+$'
+                order: 2
+              - title: Performance
+                regexp: '^.*?perf(\([[:word:]-]+\))??!?:.+$'
+                order: 3
+              - title: Other
+                order: 999
+          EOF
+              if [ "$forge" = gitlab ]; then
+                cat <<'EOF'
+          gitlab_urls:
+            api: "{{ .Env.CI_API_V4_URL }}/"
+            download: "{{ .Env.CI_SERVER_URL }}"
+            use_package_registry: true
+            use_job_token: true
+          EOF
+              fi
+              cat <<'EOF'
+          release:
+            # Explicit indentation: every line is indented, so no line of the
+            # header can end the block and add configuration of its own.
+            header: |2
+          EOF
+              if [ -n "$CLI_KIT_RELEASE_HEADER" ]; then
+                printf '%s\n' "$CLI_KIT_RELEASE_HEADER" | sed 's/^/    /'
+              else
+                echo '    # {{ .ProjectName }} {{ .Tag }}'
+              fi
+              extra_files
+              if [ "$CLI_KIT_PACKAGES" = "true" ]; then
+                cat <<'EOF'
+          nfpms:
+            - id: @NAME@
+              package_name: @NAME@
+              ids:
+                - @NAME@
+              formats:
+                - deb
+                - rpm
+              description: "{{ .Env.CLI_KIT_DESCRIPTION }}"
+              maintainer: "{{ .Env.CLI_KIT_MAINTAINER }}"
+              homepage: "{{ .Env.CI_PROJECT_URL }}"
+          EOF
+                if [ "$CLI_KIT_COMPLETIONS" = "true" ] || [ "$apt" = true ]; then
+                  echo "    contents:"
+                fi
+                if [ "$CLI_KIT_COMPLETIONS" = "true" ]; then
+                  cat <<'EOF'
+                - src: completions/@BINARY@.bash
+                  dst: /usr/share/bash-completion/completions/@BINARY@
+                  file_info:
+                    mode: 0644
+                - src: completions/_@BINARY@
+                  dst: /usr/share/zsh/site-functions/_@BINARY@
+                  file_info:
+                    mode: 0644
+                - src: completions/@BINARY@.fish
+                  dst: /usr/share/fish/vendor_completions.d/@BINARY@.fish
+                  file_info:
+                    mode: 0644
+          EOF
+                fi
+                if [ "$apt" = true ]; then
+                  cat <<'EOF'
+                - src: .cli-kit-ci/apt/@APT_NAME@.gpg
+                  dst: /usr/share/@NAME@/apt/@APT_NAME@.gpg
+                  packager: deb
+                  file_info:
+                    mode: 0644
+                - src: .cli-kit-ci/apt/@APT_NAME@.sources
+                  dst: /usr/share/@NAME@/apt/@APT_NAME@.sources
+                  packager: deb
+                  file_info:
+                    mode: 0644
+                - src: .cli-kit-ci/apt/@APT_NAME@.pref
+                  dst: /usr/share/@NAME@/apt/@APT_NAME@.pref
+                  packager: deb
+                  file_info:
+                    mode: 0644
+              overrides:
+                deb:
+                  # The repository is HTTPS.
+                  dependencies:
+                    - ca-certificates
+                  scripts:
+                    postinstall: .cli-kit-ci/apt/postinst
+          EOF
+                fi
+              fi
+              if [ "$CLI_KIT_HOMEBREW" = "true" ]; then
+                cat <<'EOF'
+          # A formula rather than a cask: the tap serves Linux and macOS alike, and
+          # formula binaries are not quarantined by macOS. GoReleaser reports
+          # `brews` as deprecated; it keeps working until GoReleaser v3.
+          brews:
+            - name: @NAME@
+              ids:
+                - binaries
+              description: "{{ .Env.CLI_KIT_DESCRIPTION }}"
+              homepage: "{{ .Env.CI_PROJECT_URL }}"
+              url_template: "{{ .Env.CI_API_V4_URL }}/projects/{{ .Env.CI_PROJECT_ID }}/packages/generic/{{ .ProjectName }}/{{ .Version }}/{{ .ArtifactName }}"
+              url_headers:
+                - "DEPLOY-TOKEN: {{ .Env.DOWNLOADER_TOKEN }}"
+              repository:
+                owner: @TAP_OWNER@
+                name: @TAP_NAME@
+                token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+              commit_author:
+                name: "{{ .Env.CLI_KIT_COMMIT_AUTHOR_NAME }}"
+                email: "{{ .Env.CLI_KIT_COMMIT_AUTHOR_EMAIL }}"
+              install: |
+                bin.install "@BINARY@"
+          EOF
+                if [ "$CLI_KIT_COMPLETIONS" = "true" ]; then
+                  cat <<'EOF'
+                bash_completion.install "completions/@BINARY@.bash" => "@BINARY@"
+                zsh_completion.install "completions/_@BINARY@"
+                fish_completion.install "completions/@BINARY@.fish"
+          EOF
+                fi
+              fi
+            } | sed -e "s|@NAME@|$name|g" -e "s|@BINARY@|$binary|g" -e "s|@MAIN@|$main|g" \
+                    -e "s|@TAP_OWNER@|$tap_owner|g" -e "s|@TAP_NAME@|$tap_name|g" \
+                    -e "s|@APT_NAME@|$apt_name|g" > "$config"
+            echo "Generated GoReleaser configuration for $name (binary $binary, main package $main)."
+          fi
+          echo "$config" > /tmp/cli-kit-ci/config-path
+          set -eu
+          config="$(cat /tmp/cli-kit-ci/config-path)"
+          exclude="$(git rev-parse --git-path info/exclude)"
+          prefix="$(git rev-parse --show-prefix)"
+          if [ -d .cli-kit-ci ]; then
+            # The APT files are untracked, which GoReleaser takes for a dirty
+            # checkout.
+            mkdir -p "$(dirname "$exclude")"
+            printf '/%s.cli-kit-ci/\n' "$prefix" >> "$exclude"
+          fi
+          if [ -n "$CLI_KIT_EXTRA_FILES" ]; then
+            # Files from other jobs or before-script are untracked, which
+            # GoReleaser takes for a dirty checkout. They are release files, not
+            # sources: let git ignore them.
+            mkdir -p "$(dirname "$exclude")"
+            set -f
+            for glob in $CLI_KIT_EXTRA_FILES; do
+              printf '/%s%s\n' "$prefix" "${glob#./}" >> "$exclude"
+            done
+            set +f
+            # Before anything is published.
+            for file in $CLI_KIT_EXTRA_FILES; do
+              if [ ! -f "$file" ]; then
+                echo "extra-files: no file matches $file" >&2
+                exit 1
+              fi
+            done
+          fi
+          if [ "$CLI_KIT_DRY_RUN" = "true" ]; then
+            goreleaser release --config "$config" --snapshot --clean
+          else
+            if [ "$CLI_KIT_REQUIRE_DEFAULT_BRANCH" = "true" ]; then
+              git fetch --force origin "$CI_DEFAULT_BRANCH"
+              if ! git merge-base --is-ancestor "$CI_COMMIT_SHA" "origin/$CI_DEFAULT_BRANCH"; then
+                echo "$CI_COMMIT_TAG is not on $CI_DEFAULT_BRANCH; refusing to release." >&2
+                exit 1
+              fi
+            fi
+            # One run: a second one would find the files the first one's hooks
+            # wrote (such as completions/) and refuse the dirty checkout.
+            goreleaser release --config "$config" --clean
+          fi
+          # A module's own configuration may put GoReleaser's output elsewhere
+          # (dist: out); the artifacts and go-release-latest take it from dist/.
+          out="$(sed -n '/^dist:/{s/^dist:[[:space:]]*//;s/[[:space:]]#.*$//;s/[[:space:]]*$//;p;q;}' "$config" | tr -d "\"'")"
+          out="${out%/}"
+          if [ -n "$out" ] && [ "$out" != dist ] && [ "$out" != ./dist ]; then
+            mkdir -p dist
+            for file in "$out"/*.tar.gz "$out"/*.zip "$out"/*.deb "$out"/*.rpm "$out"/*checksums.txt "$out"/metadata.json; do
+              if [ -f "$file" ]; then
+                cp "$file" dist/
+              fi
+            done
+          fi
+          if [ "$config" = /tmp/cli-kit-ci/goreleaser.yaml ]; then
+            # Keep the generated configuration with the artifacts, as a starting
+            # point for a module that wants its own.
+            cp "$config" dist/goreleaser.used.yaml
+          fi
+          if [ -n "$CLI_KIT_EXTRA_FILES" ]; then
+            # With the artifacts, for downloads and go-release-latest.
+            mkdir -p dist/extra-files
+            for file in $CLI_KIT_EXTRA_FILES; do
+              cp "$file" dist/extra-files/
+            done
+          fi
+      - name: Release files
+        id: files
+        if: steps.mode.outputs.released == 'true'
+        working-directory: ${{ inputs.directory }}
+        run: |
+          set -eu
+          debs=""
+          for file in dist/*.deb; do
+            if [ -f "$file" ]; then
+              debs="$debs ${file#dist/}"
+            fi
+          done
+          echo "debs=${debs# }" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.mode.outputs.released == 'true'
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: |
+            ${{ inputs.directory }}/dist/*.tar.gz
+            ${{ inputs.directory }}/dist/*.zip
+            ${{ inputs.directory }}/dist/*.deb
+            ${{ inputs.directory }}/dist/*.rpm
+            ${{ inputs.directory }}/dist/*checksums.txt
+            ${{ inputs.directory }}/dist/metadata.json
+            ${{ inputs.directory }}/dist/goreleaser.used.yaml
+            ${{ inputs.directory }}/dist/extra-files/
+
+  # Notifies the APT repository of a stable release, the way the GitLab
+  # component go-release-apt triggers its project: a POST to
+  # CLI_KIT_APT_TRIGGER_URL in the form of GitLab's pipeline trigger API, with
+  # the release's coordinates as variables. The receiver downloads the deb
+  # packages from the public GitHub release, checks them against
+  # checksums.txt and adds them. Allowed to fail, since the release itself is
+  # complete; without the secret it does nothing.
+  go-release-apt:
+    name: go-release-apt
+    needs: go-release
+    if: needs.go-release.outputs.stable == 'true' && inputs.packages && !inputs.dry-run
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Trigger
+        env:
+          TRIGGER_URL: ${{ secrets.CLI_KIT_APT_TRIGGER_URL }}
+          TRIGGER_TOKEN: ${{ secrets.CLI_KIT_APT_TRIGGER_TOKEN }}
+          TRIGGER_REF: ${{ inputs.apt-trigger-ref || vars.CLI_KIT_APT_TRIGGER_REF || 'main' }}
+          APT_PACKAGE: ${{ inputs.name }}
+          APT_VERSION: ${{ needs.go-release.outputs.tag }}
+          APT_DEBS: ${{ needs.go-release.outputs.debs }}
+        run: |
+          set -eu
+          if [ -z "$TRIGGER_URL" ]; then
+            echo "::notice::CLI_KIT_APT_TRIGGER_URL is not set: the APT repository is not notified."
+            exit 0
+          fi
+          if [ -z "$APT_DEBS" ]; then
+            echo "::warning::The release has no deb packages."
+            exit 0
+          fi
+          release_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$APT_VERSION"
+          curl --fail-with-body --silent --show-error --request POST \
+            --form-string "token=$TRIGGER_TOKEN" \
+            --form-string "ref=$TRIGGER_REF" \
+            --form-string "variables[APT_SOURCE]=github" \
+            --form-string "variables[APT_PACKAGE]=$APT_PACKAGE" \
+            --form-string "variables[APT_PROJECT_NAME]=${GITHUB_REPOSITORY##*/}" \
+            --form-string "variables[APT_VERSION]=$APT_VERSION" \
+            --form-string "variables[APT_GITHUB_REPOSITORY]=$GITHUB_REPOSITORY" \
+            --form-string "variables[APT_RELEASE_URL]=$release_url" \
+            --form-string "variables[APT_DEBS]=$APT_DEBS" \
+            --form-string "variables[APT_SOURCE_PIPELINE]=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "$TRIGGER_URL"
+          echo
+          echo "Notified the APT repository of $GITHUB_REPOSITORY $APT_VERSION ($APT_DEBS)."

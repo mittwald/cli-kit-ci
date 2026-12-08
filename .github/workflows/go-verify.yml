@@ -1,0 +1,176 @@
+# Build, vet, race-test, tidy-check and lint a Go module: the GitHub Actions
+# counterpart of the GitLab component go-verify, with the same inputs.
+#
+#   jobs:
+#     verify:
+#       uses: mittwald/cli-kit-ci/.github/workflows/go-verify.yml@<version>
+name: go-verify
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        type: string
+        default: "."
+        description: Directory of the Go module, relative to the repository root.
+      go-version:
+        type: string
+        default: "1.27"
+        description: >-
+          Go version for actions/setup-go. "1.27" is the newest 1.27 patch
+          release, so security fixes in the standard library reach the builds
+          without a new cli-kit-ci release; pin a patch ("1.27.3") to hold it.
+      golangci-lint-version:
+        type: string
+        default: v2.15.0
+        description: golangci-lint version.
+      modernize:
+        type: boolean
+        default: true
+        description: Enable the modernize linter, which reports code that newer Go features simplify.
+      golangci-lint-args:
+        type: string
+        default: ""
+        description: Extra arguments for `golangci-lint run`.
+      race:
+        type: boolean
+        default: true
+        description: Run the tests with the race detector.
+      test-packages:
+        type: string
+        default: ""
+        description: Extra Ubuntu packages the tests need, e.g. "bash zsh fish" for completion-script tests.
+      goprivate:
+        type: string
+        default: ""
+        description: >-
+          GOPRIVATE pattern for private modules, e.g. "github.com/my-org/*".
+          The jobs fetch them from github.com with the GOPRIVATE_TOKEN secret.
+    secrets:
+      GOPRIVATE_TOKEN:
+        required: false
+        description: Token that can read the private modules on github.com (goprivate).
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    name: go-test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    env:
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GONOSUMDB: ${{ inputs.goprivate }}
+      CLI_KIT_TEST_PACKAGES: ${{ inputs.test-packages }}
+      CLI_KIT_RACE: ${{ inputs.race }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          check-latest: true
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+      - name: Private modules
+        if: inputs.goprivate != ''
+        env:
+          GOPRIVATE_TOKEN: ${{ secrets.GOPRIVATE_TOKEN }}
+        run: |
+          if [ -n "$GOPRIVATE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GOPRIVATE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+      - name: Test packages
+        if: inputs.test-packages != ''
+        run: |
+          # apt-get update only warns when it cannot fetch an index;
+          # --error-on=any fails it, so a short mirror outage is retried.
+          for delay in 5 15 30 0; do
+            # shellcheck disable=SC2086 # a list of packages
+            if sudo apt-get update -qq -o Acquire::Retries=3 --error-on=any &&
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 $CLI_KIT_TEST_PACKAGES >/dev/null; then
+              exit 0
+            fi
+            if [ "$delay" -gt 0 ]; then
+              echo "Installing the test packages failed, retrying in ${delay}s" >&2
+              sleep "$delay"
+            fi
+          done
+          echo "Installing the test packages failed: $CLI_KIT_TEST_PACKAGES" >&2
+          exit 1
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: |
+          if [ "$CLI_KIT_RACE" = "true" ]; then
+            go test -race ./...
+          else
+            go test ./...
+          fi
+
+  go-mod-tidy:
+    name: go-mod-tidy
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    env:
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GONOSUMDB: ${{ inputs.goprivate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          check-latest: true
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+      - name: Private modules
+        if: inputs.goprivate != ''
+        env:
+          GOPRIVATE_TOKEN: ${{ secrets.GOPRIVATE_TOKEN }}
+        run: |
+          if [ -n "$GOPRIVATE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GOPRIVATE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+      # go.mod and go.sum must be tidy, and the downloaded modules must match
+      # the checksums go.sum records.
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - name: go mod verify
+        run: go mod verify
+
+  go-lint:
+    name: go-lint
+    runs-on: ubuntu-latest
+    env:
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GONOSUMDB: ${{ inputs.goprivate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          check-latest: true
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+      - name: Private modules
+        if: inputs.goprivate != ''
+        env:
+          GOPRIVATE_TOKEN: ${{ secrets.GOPRIVATE_TOKEN }}
+        run: |
+          if [ -n "$GOPRIVATE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GOPRIVATE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ inputs.golangci-lint-version }}
+          working-directory: ${{ inputs.directory }}
+          args: ${{ inputs.modernize && '--enable=modernize ' || '' }}${{ inputs.golangci-lint-args }}

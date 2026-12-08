@@ -1,0 +1,132 @@
+spec:
+  description: Security checks for a Go module — govulncheck, gosec, GitLab SAST and secret detection.
+  inputs:
+    stage:
+      default: verify
+      description: Stage the security jobs run in.
+    directory:
+      default: "."
+      description: Directory of the Go module, relative to the repository root.
+    go-version:
+      default: "1.27"
+      description: >-
+        golang image tag. The default follows the newest 1.27 patch release, so
+        security fixes in the standard library reach govulncheck and the builds
+        without a new cli-kit-ci release; pin a patch ("1.27.3") to hold it.
+    govulncheck-version:
+      default: v1.9.0
+      description: Version of golang.org/x/vuln/cmd/govulncheck.
+    golangci-lint-version:
+      default: v2.15.0
+      description: golangci/golangci-lint image tag the gosec job runs in.
+    gosec:
+      type: boolean
+      default: true
+      description: Run gosec, the Go security linter.
+    gosec-allow-failure:
+      type: boolean
+      default: false
+      description: >-
+        Report gosec findings without failing the pipeline, for a project
+        whose findings are not fixed or excluded yet.
+    gosec-tests:
+      type: boolean
+      default: false
+      description: >-
+        Check test files with gosec too. Tests start subprocesses, read
+        fixtures by name and fake insecure servers on purpose, so they are
+        left out by default.
+    disable-sast:
+      type: boolean
+      default: false
+      description: Skip GitLab SAST (Semgrep with GitLab's Go rules).
+    disable-secret-detection:
+      type: boolean
+      default: false
+      description: Skip GitLab secret detection (Gitleaks over the commits).
+    goprivate:
+      default: ""
+      description: GOPRIVATE pattern for private modules on this GitLab (authenticated with CI_JOB_TOKEN).
+---
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+.cli-kit-ci-security:
+  variables:
+    GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
+    GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
+    GOPRIVATE: "$[[ inputs.goprivate ]]"
+    GONOSUMDB: "$[[ inputs.goprivate ]]"
+    CLI_KIT_DIR: "$[[ inputs.directory ]]"
+  cache:
+    key:
+      prefix: go-$[[ inputs.go-version ]]
+      files:
+        - $[[ inputs.directory ]]/go.sum
+    paths:
+      - .cache/go-build/
+      - .cache/go-mod/
+    policy: pull
+  interruptible: true
+  needs: []
+  # A job without rules stays out of merge request pipelines; the workflow
+  # decides which pipelines there are, so the jobs run in all of them.
+  rules:
+    - when: on_success
+  before_script:
+    - |
+      if [ -n "$GOPRIVATE" ]; then
+        printf 'machine %s login gitlab-ci-token password %s\n' "$CI_SERVER_HOST" "$CI_JOB_TOKEN" > "$HOME/.netrc"
+        chmod 600 "$HOME/.netrc"
+      fi
+    - cd "$CLI_KIT_DIR"
+
+# govulncheck reports known vulnerabilities in the module's dependencies and
+# in the Go standard library, but only those the code can actually reach, so
+# a finding always matters. It fails the pipeline.
+govulncheck:
+  extends: .cli-kit-ci-security
+  stage: $[[ inputs.stage ]]
+  image: golang:$[[ inputs.go-version ]]
+  script:
+    - go install golang.org/x/vuln/cmd/govulncheck@$[[ inputs.govulncheck-version ]]
+    - govulncheck -show verbose ./...
+
+gosec:
+  extends: .cli-kit-ci-security
+  stage: $[[ inputs.stage ]]
+  image:
+    name: golangci/golangci-lint:$[[ inputs.golangci-lint-version ]]
+    entrypoint: [""]
+  allow_failure: $[[ inputs.gosec-allow-failure ]]
+  variables:
+    CLI_KIT_GOSEC: "$[[ inputs.gosec ]]"
+    CLI_KIT_GOSEC_TESTS: "$[[ inputs.gosec-tests ]]"
+  rules:
+    - if: $CLI_KIT_GOSEC == "true"
+  script:
+    # Only gosec, whatever the project's own linter configuration enables,
+    # but with its exclusions, so `//nolint:gosec` comments are honored.
+    # Every finding is listed: golangci-lint otherwise shows only three of a
+    # kind.
+    - golangci-lint run --enable-only=gosec --tests="$CLI_KIT_GOSEC_TESTS" --max-issues-per-linter=0 --max-same-issues=0 ./...
+
+# The SAST and secret-detection jobs come from GitLab's own templates. Their
+# configuration jobs are moved into this component's stage so the project
+# needs no `test` stage, and they start right away. The templates run in
+# merge request pipelines only with AST_ENABLE_MR_PIPELINES, and go-pipeline
+# makes merge request pipelines the only ones while a merge request is open.
+sast:
+  stage: $[[ inputs.stage ]]
+  needs: []
+  variables:
+    SAST_DISABLED: "$[[ inputs.disable-sast ]]"
+    AST_ENABLE_MR_PIPELINES: "true"
+
+secret_detection:
+  stage: $[[ inputs.stage ]]
+  needs: []
+  variables:
+    SECRET_DETECTION_DISABLED: "$[[ inputs.disable-secret-detection ]]"
+    AST_ENABLE_MR_PIPELINES: "true"

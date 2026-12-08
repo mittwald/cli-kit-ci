@@ -1,0 +1,144 @@
+spec:
+  description: Build, vet, race-test, tidy-check and lint a Go module.
+  inputs:
+    stage:
+      default: verify
+      description: Stage the verify jobs run in.
+    directory:
+      default: "."
+      description: Directory of the Go module, relative to the repository root.
+    go-version:
+      default: "1.27"
+      description: >-
+        golang image tag. The default follows the newest 1.27 patch release, so
+        security fixes in the standard library reach govulncheck and the builds
+        without a new cli-kit-ci release; pin a patch ("1.27.3") to hold it.
+    golangci-lint-version:
+      default: v2.15.0
+      description: golangci/golangci-lint image tag.
+    modernize:
+      type: boolean
+      default: true
+      description: Enable the modernize linter, which reports code that newer Go features simplify.
+    golangci-lint-args:
+      default: ""
+      description: Extra arguments for `golangci-lint run`.
+    race:
+      type: boolean
+      default: true
+      description: Run the tests with the race detector.
+    test-packages:
+      default: ""
+      description: Extra Debian packages the tests need, e.g. "bash zsh fish" for completion-script tests.
+    goprivate:
+      default: ""
+      description: >-
+        GOPRIVATE pattern for private modules on this GitLab, e.g. "gitlab.example.com".
+        When set, the jobs authenticate with CI_JOB_TOKEN; add this project to each
+        private dependency's job token allowlist.
+---
+.cli-kit-ci-go:
+  variables:
+    GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
+    GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
+    GOPRIVATE: "$[[ inputs.goprivate ]]"
+    GONOSUMDB: "$[[ inputs.goprivate ]]"
+    CLI_KIT_DIR: "$[[ inputs.directory ]]"
+  cache:
+    key:
+      prefix: go-$[[ inputs.go-version ]]
+      files:
+        - $[[ inputs.directory ]]/go.sum
+    paths:
+      - .cache/go-build/
+      - .cache/go-mod/
+  interruptible: true
+  needs: []
+  # A job without rules stays out of merge request pipelines; the workflow
+  # decides which pipelines there are, so the jobs run in all of them.
+  rules:
+    - when: on_success
+  before_script:
+    - |
+      if [ -n "$GOPRIVATE" ]; then
+        printf 'machine %s login gitlab-ci-token password %s\n' "$CI_SERVER_HOST" "$CI_JOB_TOKEN" > "$HOME/.netrc"
+        chmod 600 "$HOME/.netrc"
+      fi
+    - cd "$CLI_KIT_DIR"
+
+go-test:
+  extends: .cli-kit-ci-go
+  stage: $[[ inputs.stage ]]
+  image: golang:$[[ inputs.go-version ]]
+  # A failed package install exits 75 (EX_TEMPFAIL) after its own retries: the
+  # mirror was unreachable, so GitLab retries the job. A failing test exits
+  # with another code and is not retried.
+  retry:
+    max: 2
+    exit_codes: 75
+  script:
+    - |
+      if [ -n "$[[ inputs.test-packages ]]" ]; then
+        # apt-get update only warns when it cannot fetch an index, and the
+        # install then fails with "Unable to locate package". --error-on=any
+        # fails the update itself, so a short mirror outage is retried here.
+        installed=false
+        for delay in 5 15 30 0; do
+          if apt-get update -qq -o Acquire::Retries=3 --error-on=any &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 $[[ inputs.test-packages ]] >/dev/null; then
+            installed=true
+            break
+          fi
+          if [ "$delay" -gt 0 ]; then
+            echo "Installing the test packages failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+          fi
+        done
+        if [ "$installed" != true ]; then
+          echo "Installing the test packages failed: $[[ inputs.test-packages ]]" >&2
+          exit 75
+        fi
+      fi
+    - go build ./...
+    - go vet ./...
+    - |
+      if [ "$[[ inputs.race ]]" = "true" ]; then
+        go test -race ./...
+      else
+        go test ./...
+      fi
+
+go-mod-tidy:
+  extends: .cli-kit-ci-go
+  stage: $[[ inputs.stage ]]
+  image: golang:$[[ inputs.go-version ]]
+  script:
+    # go.mod and go.sum must be tidy, and the downloaded modules must match
+    # the checksums go.sum records.
+    - go mod tidy -diff
+    - go mod verify
+
+go-lint:
+  extends: .cli-kit-ci-go
+  stage: $[[ inputs.stage ]]
+  image:
+    name: golangci/golangci-lint:$[[ inputs.golangci-lint-version ]]
+    entrypoint: [""]
+  variables:
+    GOLANGCI_LINT_CACHE: "$CI_PROJECT_DIR/.cache/golangci-lint"
+  cache:
+    key:
+      prefix: golangci-$[[ inputs.golangci-lint-version ]]
+      files:
+        - $[[ inputs.directory ]]/go.sum
+    paths:
+      - .cache/go-build/
+      - .cache/go-mod/
+      - .cache/golangci-lint/
+  script:
+    - |
+      args="$[[ inputs.golangci-lint-args ]]"
+      if [ "$[[ inputs.modernize ]]" = "true" ]; then
+        args="--enable=modernize $args"
+      fi
+      golangci-lint run $args ./...
