@@ -1,0 +1,14 @@
+# The actions of the workflows are pinned by SHA; Dependabot keeps the pins
+# and their version comments current. The example module under test/ pins
+# cli-kit on purpose, so Go modules are left out.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
